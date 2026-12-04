@@ -29,6 +29,18 @@ service cloud.firestore {
     function existing() { return resource.data; }
     function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
 
+    // Code personnel du lecteur : empreinte SHA-256 hexadécimale du code.
+    function isCodeHash(value) { return value is string && value.size() == 64; }
+
+    // Vrai quand cet appareil a saisi le bon code du lecteur (voir
+    // src/lib/readerAccess.ts). Les deux documents sont illisibles côté client.
+    function readerUnlocked(readerId) {
+      return exists(/databases/$(database)/documents/reader_codes/$(readerId)) &&
+             exists(/databases/$(database)/documents/reader_unlocks/$(readerId)) &&
+             get(/databases/$(database)/documents/reader_unlocks/$(readerId)).data.codeHash ==
+               get(/databases/$(database)/documents/reader_codes/$(readerId)).data.codeHash;
+    }
+
     // 1. Entities Validation
     function isValidParish(data) {
       return data.keys().hasAll(['name', 'adminId', 'password']) &&
@@ -125,6 +137,18 @@ service cloud.firestore {
              (!data.keys().contains('pdfData') || data.pdfData is string) &&
              (!data.keys().contains('pdfName') || data.pdfName is string) &&
              (!data.keys().contains('pdfType') || data.pdfType is string);
+    }
+
+    function isValidResponse(data) {
+      return data.keys().hasAll(['parishId', 'massId', 'planningId', 'readerId', 'status', 'updatedAt']) &&
+             isValidId(data.parishId) &&
+             isValidId(data.massId) &&
+             isValidId(data.planningId) &&
+             isValidId(data.readerId) &&
+             data.status in ['confirmed', 'declined'] &&
+             (!data.keys().contains('message') ||
+               data.message == null ||
+               (data.message is string && data.message.size() <= 300));
     }
 
     function isValidExcuse(data) {
@@ -240,6 +264,53 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Réponses des lecteurs à leur assignation (confirmation / désistement),
+    // écrites depuis la page publique — le lecteur n'a pas de compte. La clé
+    // du document est `<planningId>_<readerId>`, donc une réponse par poste.
+    //
+    // Garde-fou d'identité : il faut avoir saisi le code personnel du lecteur
+    // sur cet appareil (`reader_unlocks`), sinon n'importe qui pourrait
+    // confirmer ou annuler une lecture au nom d'un autre.
+    match /assignment_responses/{responseId} {
+      allow read: if true;
+      allow create: if isValidResponse(incoming()) &&
+                      readerUnlocked(incoming().readerId);
+      allow update: if isValidResponse(incoming()) &&
+                      incoming().readerId == existing().readerId &&
+                      incoming().planningId == existing().planningId &&
+                      readerUnlocked(incoming().readerId);
+      allow delete: if false;
+    }
+
+    // Codes personnels des lecteurs : l'empreinte du code, jamais le code.
+    // Aucune lecture côté client (elle donnerait la clé d'identité) ; la
+    // création se fait à la première déclaration, et la paroisse peut
+    // réinitialiser un code en supprimant le document.
+    match /reader_codes/{readerId} {
+      allow get, list: if false;
+      allow create: if isValidId(readerId) &&
+                       incoming().keys().hasAll(['readerId', 'parishId', 'codeHash', 'createdAt']) &&
+                       incoming().readerId == readerId &&
+                       isValidId(incoming().parishId) &&
+                       isCodeHash(incoming().codeHash) &&
+                       get(/databases/$(database)/documents/readers/$(readerId)).data.parishId == incoming().parishId;
+      allow update: if false;
+      allow delete: if isAnyAdmin(existing().parishId);
+    }
+
+    // Preuve qu'un appareil connaît le code du lecteur : elle ne peut être
+    // écrite qu'avec l'empreinte exacte du code enregistré.
+    match /reader_unlocks/{readerId} {
+      allow get, list: if false;
+      allow create, update: if isValidId(readerId) &&
+                               incoming().keys().hasAll(['readerId', 'codeHash']) &&
+                               incoming().readerId == readerId &&
+                               isCodeHash(incoming().codeHash) &&
+                               exists(/databases/$(database)/documents/reader_codes/$(readerId)) &&
+                               incoming().codeHash == get(/databases/$(database)/documents/reader_codes/$(readerId)).data.codeHash;
+      allow delete: if false;
+    }
+
     // Jetons d'abonnement push (FCM Web Push) : chaque appareil écrit son
     // propre jeton ; la collection n'est jamais lue côté client (la Cloud
     // Function la lit avec les droits admin).
@@ -253,6 +324,7 @@ service cloud.firestore {
                        incoming().parishId == null ||
                        isValidId(incoming().parishId)) &&
                      (!incoming().keys().contains('uid') || incoming().uid == null || incoming().uid is string) &&
+                     (!incoming().keys().contains('readerId') || incoming().readerId == null || incoming().readerId is string) &&
                      (!incoming().keys().contains('platform') || incoming().platform is string);
       allow update: if incoming().token == existing().token;
       allow delete: if true; // Chaque appareil peut se désabonner

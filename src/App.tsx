@@ -82,6 +82,7 @@ import {
   addDoc, 
   updateDoc, 
   doc, 
+  setDoc,
   serverTimestamp,
   orderBy,
   limit,
@@ -103,6 +104,7 @@ import {
   ReaderAssignment,
   Meeting,
   Feedback,
+  AssignmentResponse,
   Excuse,
   Contribution,
   Report
@@ -116,7 +118,23 @@ import { InstallPWA } from './components/InstallPWA';
 import { NotificationsBell } from './components/NotificationsBell';
 import { VisitorsCard } from './components/VisitorsCard';
 import { trackVisit } from './lib/visits';
-import { markMassCreatedLocally, notifyNewMassesFromSnapshot } from './lib/notifications';
+import {
+  enableMassAlerts,
+  ensurePushSubscription,
+  markMassCreatedLocally,
+  notifyNewMassesFromSnapshot,
+} from './lib/notifications';
+import {
+  clearStoredReader,
+  getLastParishId,
+  getStoredReaderCodeHash,
+  getStoredReaderId,
+  getStoredReaderName,
+  rememberLastParish,
+  storeReader,
+  storeReaderCodeHash,
+} from './lib/reader';
+import { claimOrVerifyReader, unlockReader } from './lib/readerAccess';
 import { Button, Card, Badge, PageHeader, SectionTitle, StatCard, Field, Input, Select, EmptyState, Modal, inputClass } from './components/ui';
 import { NAV_GROUPS, NAV_ITEMS, getNavItem, MOBILE_PRIMARY, NavId } from './navigation';
 import { ROLES, evaluateEligibility, proposeRanking, requiredMeetingsFor, carryOverPreparation, rankingDateOf, emptyPreparation, autoProposePlanning, ReaderEligibility } from './lib/ranking';
@@ -865,6 +883,27 @@ const PlanningView = ({ masses, readers, meetings, parishId, onReaderPatched }: 
   const [attendanceRecords, setAttendanceRecords] = useState<Attendance[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
+  /** Confirmations / désistements des lecteurs, clé `${massId}:${readerId}`. */
+  const [responses, setResponses] = useState<Record<string, AssignmentResponse>>({});
+
+  useEffect(() => {
+    if (!parishId) return;
+    const q = query(collection(db, 'assignment_responses'), where('parishId', '==', parishId));
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        const map: Record<string, AssignmentResponse> = {};
+        snapshot.forEach((d) => {
+          const r = { ...(d.data() as AssignmentResponse), id: d.id };
+          map[`${r.massId}:${r.readerId}`] = r;
+        });
+        setResponses(map);
+      },
+      (error) => {
+        console.warn('Réponses des lecteurs indisponibles', error);
+      },
+    );
+  }, [parishId]);
 
   useEffect(() => {
     if (!parishId) return;
@@ -1342,6 +1381,19 @@ const PlanningView = ({ masses, readers, meetings, parishId, onReaderPatched }: 
                       </a>
                     ) : (
                       <p className="text-[10px] text-slate-500 font-mono truncate">{assignedReader.email || 'Pas de contact'}</p>
+                    )}
+                    {responses[`${selectedMass.id}:${assignedReader.id}`] && (
+                      <span
+                        className={`mt-1 inline-flex w-fit items-center gap-1 rounded-lg border px-2 py-1 text-[8px] font-black uppercase tracking-wider ${
+                          responses[`${selectedMass.id}:${assignedReader.id}`].status === 'confirmed'
+                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                            : 'border-red-500/40 bg-red-500/10 text-red-400'
+                        }`}
+                      >
+                        {responses[`${selectedMass.id}:${assignedReader.id}`].status === 'confirmed'
+                          ? 'Présence confirmée'
+                          : 'S’est désisté'}
+                      </span>
                     )}
                   </div>
                 ) : (
@@ -3682,6 +3734,11 @@ const LandingView = ({
   const [upcomingMasses, setUpcomingMasses] = useState<Mass[]>([]);
   const [upcomingError, setUpcomingError] = useState(false);
   const [parishInfo, setParishInfo] = useState<Record<string, Parish>>({});
+  /** Dernière paroisse ouverte sur cet appareil : reprise en un clic. */
+  const lastParish = useMemo(() => {
+    const id = getLastParishId();
+    return id ? parishes.find((p) => p.id === id) || null : null;
+  }, [parishes]);
 
   useEffect(() => {
     // Fetch some upcoming masses across all parishes
@@ -3772,6 +3829,17 @@ const LandingView = ({
                   className="w-full bg-slate-900/50 border border-slate-800 rounded-[32px] py-5 pl-14 pr-6 outline-none focus:ring-2 ring-accent/20 transition-all text-white placeholder:text-slate-600"
                 />
               </div>
+
+              {lastParish && (
+                <button
+                  type="button"
+                  onClick={() => onSelectParish(lastParish)}
+                  className="flex items-center gap-2 rounded-2xl border border-accent/30 bg-accent/10 px-4 py-3 text-[10px] font-black uppercase tracking-widest text-accent transition-colors hover:bg-accent hover:text-midnight"
+                >
+                  Reprendre {lastParish.name}
+                  <ChevronRight size={14} />
+                </button>
+              )}
             </div>
 
             <motion.div 
@@ -4004,6 +4072,15 @@ const PublicParishConsultation = ({ parish, onBack, onAdminRequest, onEstechClic
   const [feedbacks, setFeedbacks] = useState<Feedback[]>([]);
   const [meetings, setMeetings] = useState<Meeting[]>([]);
   const [loading, setLoading] = useState(true);
+  /** Réponses des lecteurs à leurs assignations, clé `${massId}:${readerId}`. */
+  const [responses, setResponses] = useState<Record<string, AssignmentResponse>>({});
+  /** Lecteur choisi sur cet appareil (« je suis… »), mémorisé localement. */
+  const [myReaderId, setMyReaderId] = useState<string | null>(() => getStoredReaderId());
+  /** Lecteur en attente de son code personnel (preuve d'identité). */
+  const [codeReader, setCodeReader] = useState<Reader | null>(null);
+  const [codeInput, setCodeInput] = useState('');
+  const [codeBusy, setCodeBusy] = useState(false);
+  const [codeError, setCodeError] = useState<string | null>(null);
   const [expandedMassReaders, setExpandedMassReaders] = useState<Record<string, boolean>>({});
   const [showAllWeeks, setShowAllWeeks] = useState(false);
   const [excuseModal, setExcuseModal] = useState<{isOpen: boolean, date: string}>({isOpen: false, date: ''});
@@ -4019,9 +4096,10 @@ const PublicParishConsultation = ({ parish, onBack, onAdminRequest, onEstechClic
   const [regRoles, setRegRoles] = useState<string[]>([]);
   const [regPhoto, setRegPhoto] = useState<string | null>(null);
   /** Onglets publics (avant connexion) : Messes · Excuses · S'inscrire */
-  const [publicTab, setPublicTab] = useState<'masses' | 'excuses' | 'register'>('masses');
+  const [publicTab, setPublicTab] = useState<'masses' | 'me' | 'excuses' | 'register'>('masses');
   const PUBLIC_TABS = [
     { id: 'masses' as const, label: 'Messes', icon: CalendarDays },
+    { id: 'me' as const, label: 'Mon espace', icon: UserCircle },
     { id: 'excuses' as const, label: 'Excuses', icon: FileText },
     { id: 'register' as const, label: "S'inscrire", icon: UserPlus },
   ];
@@ -4131,6 +4209,163 @@ const PublicParishConsultation = ({ parish, onBack, onAdminRequest, onEstechClic
     e.target.value = '';
   };
 
+  // Un lecteur identifié sur cet appareil doit avoir un jeton portant son
+  // readerId, sinon les alertes personnelles ne peuvent pas le cibler.
+  useEffect(() => {
+    if (!myReaderId) return;
+    void ensurePushSubscription(parish.id);
+    // Rejoue silencieusement la preuve d'identité : les règles Firestore
+    // l'exigent avant d'accepter une confirmation ou un désistement.
+    const codeHash = getStoredReaderCodeHash();
+    if (codeHash) void unlockReader(myReaderId, codeHash).catch(() => {});
+  }, [myReaderId, parish.id]);
+
+  /** Lecteurs proposés dans « je suis… », triés par nom. */
+  const sortedReaders = useMemo(
+    () =>
+      [...readers]
+        .filter((r) => r.isActive !== false)
+        .sort((a, b) => `${a.name} ${a.prenom}`.localeCompare(`${b.name} ${b.prenom}`, 'fr')),
+    [readers],
+  );
+
+  const me = useMemo(
+    () => (myReaderId ? readers.find((r) => r.id === myReaderId) || null : null),
+    [readers, myReaderId],
+  );
+  const meLabel = me ? `${me.prenom} ${me.name}` : getStoredReaderName() || 'ce lecteur';
+
+  /** Lectures à venir du lecteur identifié sur cet appareil. */
+  const myAssignments = useMemo(() => {
+    if (!myReaderId) return [] as { mass: Mass; planning: Planning; assignment: ReaderAssignment }[];
+    return masses
+      .filter((m) => new Date(m.date).getTime() >= Date.now())
+      .sort((a, b) => a.date.localeCompare(b.date))
+      .map((mass) => {
+        const planning = plannings[mass.id];
+        const assignment = planning?.assignments?.find((a) => a.readerId === myReaderId);
+        return assignment && planning ? { mass, planning, assignment } : null;
+      })
+      .filter(
+        (item): item is { mass: Mass; planning: Planning; assignment: ReaderAssignment } =>
+          Boolean(item),
+      );
+  }, [masses, plannings, myReaderId]);
+
+  /** « Je suis… » : on demande d'abord le code personnel, avant d'adopter le nom. */
+  const chooseReader = (readerId: string) => {
+    if (!readerId) return;
+    const reader = readers.find((r) => r.id === readerId);
+    if (!reader) return;
+    setCodeReader(reader);
+    setCodeInput('');
+    setCodeError(null);
+  };
+
+  const closeCodeDialog = () => {
+    if (codeBusy) return;
+    setCodeReader(null);
+    setCodeInput('');
+    setCodeError(null);
+  };
+
+  /**
+   * Vérifie (ou crée à la première visite) le code du lecteur. Le nom n'est
+   * adopté que si le code est bon : un autre lecteur ne peut pas se déclarer
+   * à la place de celui-ci depuis son propre téléphone.
+   */
+  const submitCode = async () => {
+    if (!codeReader || codeBusy) return;
+    const code = codeInput.replace(/\D/g, '');
+    if (code.length !== 6) {
+      setCodeError('Le code doit contenir 6 chiffres.');
+      return;
+    }
+    setCodeBusy(true);
+    setCodeError(null);
+    try {
+      const { status, codeHash } = await claimOrVerifyReader(codeReader, code);
+      if (status === 'wrong') {
+        setCodeError(
+          'Ce code ne correspond pas. Réessayez, ou demandez à la paroisse de réinitialiser votre code.',
+        );
+        return;
+      }
+      storeReader(codeReader.id, `${codeReader.prenom} ${codeReader.name}`);
+      storeReaderCodeHash(codeHash);
+      setMyReaderId(codeReader.id);
+      setCodeReader(null);
+      setCodeInput('');
+      // Le jeton de cet appareil est réécrit avec l'identité : les alertes
+      // personnelles (« votre lecture est fixée ») arrivent ici.
+      void ensurePushSubscription(parish.id, { force: true });
+      toast.success(
+        status === 'claimed'
+          ? `${codeReader.prenom}, votre code est enregistré : cet appareil est prêt.`
+          : `Code vérifié, bienvenue ${codeReader.prenom} !`,
+      );
+    } catch (e) {
+      console.error(e);
+      setCodeError('Vérification impossible. Vérifiez votre connexion et réessayez.');
+    } finally {
+      setCodeBusy(false);
+    }
+  };
+
+  const enableAlerts = async () => {
+    const mode = await enableMassAlerts(parish.id);
+    if (mode === 'denied') {
+      toast.error('Notifications refusées : autorisez-les dans les réglages du navigateur.');
+      return;
+    }
+    toast.success(
+      mode === 'push'
+        ? 'Alertes activées : vous serez prévenu(e) sur ce téléphone, même app fermée.'
+        : 'Alertes activées pour cet appareil.',
+    );
+  };
+
+  /** Confirmation / désistement, enregistré côté paroisse (collection publique). */
+  const respondToAssignment = async (
+    mass: Mass,
+    planning: Planning,
+    status: 'confirmed' | 'declined',
+  ) => {
+    if (!myReaderId) return;
+    const key = `${mass.id}:${myReaderId}`;
+    const now = new Date().toISOString();
+    const responseId = `${planning.id}_${myReaderId}`;
+    const payload = {
+      parishId: parish.id,
+      massId: mass.id,
+      planningId: planning.id,
+      readerId: myReaderId,
+      status,
+      createdAt: responses[key]?.createdAt || now,
+      updatedAt: now,
+    };
+    try {
+      await setDoc(doc(db, 'assignment_responses', responseId), payload, { merge: true });
+      setResponses((prev) => ({ ...prev, [key]: { ...payload, id: responseId } }));
+      toast.success(
+        status === 'confirmed'
+          ? 'Présence confirmée, merci !'
+          : 'Désistement enregistré : la paroisse est prévenue et vous remplacera.',
+      );
+    } catch (e: any) {
+      console.error(e);
+      // Code absent ou erroné sur cet appareil : on le redemande plutôt que
+      // de laisser passer une réponse au nom de quelqu'un d'autre.
+      if (e?.code === 'permission-denied' && me) {
+        setCodeReader(me);
+        setCodeInput('');
+        setCodeError('Saisissez votre code personnel pour répondre à cette lecture.');
+        return;
+      }
+      toast.error("Enregistrement impossible. Vérifiez votre connexion et réessayez.");
+    }
+  };
+
   const toggleExpanded = (massId: string) => {
     setExpandedMassReaders(prev => ({
       ...prev,
@@ -4185,7 +4420,20 @@ const PublicParishConsultation = ({ parish, onBack, onAdminRequest, onEstechClic
       setMeetings(mt);
     });
 
-    return () => { unsubMasses(); unsubPlannings(); unsubReaders(); unsubFeedbacks(); unsubMeetings(); };
+    // Confirmations / désistements : le lecteur voit l'état, la paroisse aussi.
+    const rsQ = query(collection(db, 'assignment_responses'), where('parishId', '==', parish.id));
+    const unsubResponses = onSnapshot(rsQ, (snapshot) => {
+      const map: Record<string, AssignmentResponse> = {};
+      snapshot.forEach((d) => {
+        const r = { ...(d.data() as AssignmentResponse), id: d.id };
+        map[`${r.massId}:${r.readerId}`] = r;
+      });
+      setResponses(map);
+    }, (error) => {
+      console.warn('Réponses des lecteurs indisponibles', error);
+    });
+
+    return () => { unsubMasses(); unsubPlannings(); unsubReaders(); unsubFeedbacks(); unsubMeetings(); unsubResponses(); };
     // Dépendre de l'id uniquement : une nouvelle instance de l'objet parish
     // (à chaque snapshot de la liste des paroisses) ne doit pas reconstruire
     // les 5 abonnements — chaque réabonnement relit toute la collection.
@@ -4526,6 +4774,149 @@ const PublicParishConsultation = ({ parish, onBack, onAdminRequest, onEstechClic
         )}
 
         {/* Onglet Messes : semaine récente par défaut, puis les semaines suivantes (avant connexion) */}
+        {publicTab === 'me' && (
+          <Card className="border-accent/20 bg-accent/10">
+            <SectionTitle icon={UserCircle}>Mon espace lecteur</SectionTitle>
+            {!myReaderId ? (
+              <div className="mt-4 max-w-md space-y-3">
+                <p className="text-xs leading-relaxed text-slate-400">
+                  Choisissez votre nom : l'app affichera vos lectures, vous permettra de confirmer votre
+                  présence et préviendra ce téléphone dès que la paroisse vous classe.
+                </p>
+                <p className="text-[11px] leading-relaxed text-slate-500">
+                  Un code personnel à 6 chiffres protège votre nom : vous le choisissez la première fois,
+                  et il empêche une autre personne de confirmer ou d'annuler vos lectures à votre place.
+                </p>
+                <Select value="" onChange={(e) => chooseReader(e.target.value)} className={inputClass}>
+                  <option value="">— Je suis… —</option>
+                  {sortedReaders.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {`${r.prenom} ${r.name} ${r.postnom}`.trim()}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            ) : (
+              <div className="mt-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-background/60 p-3">
+                  <p className="text-xs font-bold text-white">Connecté comme {meLabel}</p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      variant="secondary"
+                      className="px-3 py-1.5 text-[10px]"
+                      onClick={() => {
+                        clearStoredReader();
+                        setMyReaderId(null);
+                      }}
+                    >
+                      Changer de nom
+                    </Button>
+                    <Button variant="accent" className="px-3 py-1.5 text-[10px]" onClick={enableAlerts}>
+                      Être prévenu(e) sur ce téléphone
+                    </Button>
+                  </div>
+                </div>
+
+                {myAssignments.length === 0 ? (
+                  <p className="rounded-2xl border border-dashed border-slate-800 p-6 text-center text-xs italic text-slate-500">
+                    Aucune lecture à venir pour vous. Vous serez prévenu(e) dès que la paroisse vous classe.
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    {myAssignments.map(({ mass, planning, assignment }) => {
+                      const response = responses[`${mass.id}:${myReaderId}`];
+                      const roleLabel =
+                        ROLES.find((r) => r.id === assignment.role)?.label || assignment.role;
+                      return (
+                        <div
+                          key={mass.id}
+                          className="flex flex-col gap-3 rounded-2xl border border-slate-800 bg-background/60 p-4 md:flex-row md:items-center md:justify-between"
+                        >
+                          <div>
+                            <p className="text-[10px] font-black uppercase tracking-widest text-accent">
+                              {roleLabel}
+                            </p>
+                            <p className="mt-1 text-sm font-bold text-white">{mass.title}</p>
+                            <p className="text-[11px] text-slate-500">
+                              {format(parseISO(mass.date), "EEEE d MMMM 'à' HH:mm", { locale: fr })}
+                            </p>
+                            {response && (
+                              <span
+                                className={`mt-2 inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[8px] font-black uppercase tracking-wider ${
+                                  response.status === 'confirmed'
+                                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                                    : 'border-red-500/40 bg-red-500/10 text-red-400'
+                                }`}
+                              >
+                                {response.status === 'confirmed'
+                                  ? 'Présence confirmée'
+                                  : 'Désistement enregistré'}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <Button
+                              variant={response?.status === 'confirmed' ? 'accent' : 'secondary'}
+                              className="px-3 py-1.5 text-[10px]"
+                              onClick={() => void respondToAssignment(mass, planning, 'confirmed')}
+                            >
+                              Je confirme
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              className="px-3 py-1.5 text-[10px] text-red-400"
+                              onClick={() => void respondToAssignment(mass, planning, 'declined')}
+                            >
+                              Je ne serai pas là
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </Card>
+        )}
+
+        {/* Code personnel : preuve d'identité avant de confirmer une lecture */}
+        <Modal isOpen={codeReader !== null} onClose={closeCodeDialog} title="Votre code personnel">
+          <p className="text-xs leading-relaxed text-slate-400">
+            {codeReader ? `${codeReader.prenom} ${codeReader.name}` : ''} — saisissez votre code à 6
+            chiffres. La première fois, choisissez-le et retenez-le : il empêche une autre personne de
+            confirmer ou d'annuler vos lectures à votre place.
+          </p>
+          <div className="mt-4 space-y-3">
+            <Field label="Code à 6 chiffres">
+              <Input
+                type="password"
+                inputMode="numeric"
+                autoComplete="off"
+                maxLength={6}
+                value={codeInput}
+                onChange={(e) => setCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="••••••"
+                className="text-center text-lg tracking-[0.5em]"
+              />
+            </Field>
+            {codeError && <p className="text-xs font-semibold text-red-400">{codeError}</p>}
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" onClick={closeCodeDialog} disabled={codeBusy}>
+                Annuler
+              </Button>
+              <Button
+                variant="accent"
+                loading={codeBusy}
+                disabled={codeInput.length !== 6}
+                onClick={() => void submitCode()}
+              >
+                Valider
+              </Button>
+            </div>
+          </div>
+        </Modal>
+
         {publicTab === 'masses' && (loading ? (
           <div className="flex flex-col items-center justify-center py-32 space-y-4">
             <Logo className="w-16 h-16" showText={false} />
@@ -5396,7 +5787,32 @@ export default function App() {
 
   const setSelectedPublicParish = (p: Parish | null) => {
     setSelectedPublicParishId(p ? p.id : null);
+    // Paroisse mémorisée + URL partageable (`?paroisse=…`) : un lecteur peut
+    // recevoir le lien direct et le garder en raccourci.
+    rememberLastParish(p ? p.id : null);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      if (p) url.searchParams.set('paroisse', p.id);
+      else url.searchParams.delete('paroisse');
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    }
   };
+
+  // Lien direct `?paroisse=<id>`, ou réouverture de la dernière paroisse pour
+  // un appareil installé qui a déjà choisi son nom de lecteur.
+  useEffect(() => {
+    if (parishes.length === 0 || selectedPublicParishId) return;
+    if (parishLoggedIn || currentParish) return;
+    const fromUrl = new URLSearchParams(window.location.search).get('paroisse');
+    const standalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+    const remembered = standalone && getStoredReaderId() ? getLastParishId() : null;
+    const candidate = fromUrl || remembered;
+    if (candidate && parishes.some((p) => p.id === candidate)) {
+      setSelectedPublicParishId(candidate);
+    }
+  }, [parishes, selectedPublicParishId, parishLoggedIn, currentParish]);
 
   const ParishPasswordModal = ({ parish }: { parish: Parish }) => {
     const handleRequestReset = async () => {

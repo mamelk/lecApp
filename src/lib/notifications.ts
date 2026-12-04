@@ -3,6 +3,7 @@ import { doc, deleteDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { format, parseISO } from 'date-fns';
 import { fr } from 'date-fns/locale';
 import { db, auth } from './firebase';
+import { getStoredReaderId } from './reader';
 import type { Mass } from '../types';
 
 /**
@@ -232,6 +233,10 @@ const registerPushToken = async (parishId: string | null): Promise<'push' | 'loc
       token,
       // null = alertes pour toutes les paroisses (page d'accueil publique).
       parishId: parishId ?? null,
+      // Identité lecteur choisie sur cet appareil : c'est elle qui permet à la
+      // Cloud Function de prévenir UNIQUEMENT le lecteur classé (alertes
+      // personnelles « votre lecture est fixée »).
+      readerId: getStoredReaderId(),
       uid: auth.currentUser?.uid ?? null,
       platform: /android/i.test(navigator.userAgent)
         ? 'android'
@@ -248,8 +253,8 @@ const registerPushToken = async (parishId: string | null): Promise<'push' | 'loc
   return 'push';
 };
 
-/** Enregistrement réussi pendant cette session (évite les appels répétés). */
-let ensuredThisSession = false;
+/** Abonnement déjà enregistré pendant cette session (clé paroisse+lecteur). */
+let ensuredKey: string | null = null;
 
 /**
  * Ré-abonne silencieusement cet appareil si la permission est déjà accordée
@@ -257,8 +262,15 @@ let ensuredThisSession = false;
  * échec réseau précédent, ancienne version de l'app…). Sans cela, un appareil
  * n'était jamais abonné au push tant que l'utilisateur ne recliquait pas.
  */
-export const ensurePushSubscription = async (parishId: string | null): Promise<void> => {
-  if (ensuredThisSession) return;
+export const ensurePushSubscription = async (
+  parishId: string | null,
+  options: { force?: boolean } = {},
+): Promise<void> => {
+  const readerId = getStoredReaderId();
+  const key = `${parishId ?? '-'}|${readerId ?? '-'}`;
+  // Le lecteur vient de choisir son nom : `force` réécrit le jeton pour que
+  // les alertes personnelles arrivent sur cet appareil.
+  if (!options.force && ensuredKey === key) return;
   if (!notificationsSupported() || Notification.permission !== 'granted') return;
   if (!VAPID_KEY || !('PushManager' in window)) return;
   if (localStorage.getItem(OPTOUT_STORAGE_KEY)) return;
@@ -267,7 +279,7 @@ export const ensurePushSubscription = async (parishId: string | null): Promise<v
     // renouvelle les jetons, et un jeton supprimé côté serveur (nettoyage des
     // jetons expirés) ne doit pas couper définitivement les alertes.
     const mode = await registerPushToken(parishId);
-    ensuredThisSession = mode === 'push';
+    if (mode === 'push') ensuredKey = key;
   } catch (e) {
     console.warn('Ré-abonnement push silencieux impossible', e);
   }
@@ -283,7 +295,7 @@ export const subscribeToMassNotifications = async (
 
   try {
     const mode = await registerPushToken(parishId);
-    if (mode === 'push') ensuredThisSession = true;
+    if (mode === 'push') ensuredKey = `${parishId ?? '-'}|${getStoredReaderId() ?? '-'}`;
     return mode;
   } catch (e) {
     console.error('Abonnement FCM impossible', e);

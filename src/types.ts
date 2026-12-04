@@ -115,6 +115,23 @@ export interface Meeting {
   description?: string;
 }
 
+/**
+ * Réponse d'un lecteur à son assignation, écrite depuis la page publique
+ * (« Je confirme » / « Je ne serai pas là »). Le lecteur n'a pas de compte :
+ * la clé du document est `<planningId>_<readerId>`.
+ */
+export interface AssignmentResponse {
+  id: string;
+  parishId: string;
+  massId: string;
+  planningId: string;
+  readerId: string;
+  status: 'confirmed' | 'declined';
+  message?: string | null;
+  createdAt: string; // ISO
+  updatedAt: string; // ISO
+}
+
 export interface Feedback {
   id: string;
   parishId: string;
