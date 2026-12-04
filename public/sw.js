@@ -3,7 +3,7 @@
    - build assets (hashed): cache first, they never change name
    - cross-origin requests (Firestore, Auth): ignored, handled by the SDK */
 
-const CACHE_NAME = 'lecapp-v7';
+const CACHE_NAME = 'lecapp-v8';
 
 // Assets the launcher needs to draw the app icon in the device's app list:
 // the manifest plus every icon, cached at install time so the logo resolves
@@ -53,7 +53,7 @@ self.addEventListener('push', (event) => {
     const notification = (data && data.notification) || {};
     payload.title = raw.title || notification.title || payload.title;
     payload.body = raw.body || notification.body || payload.body;
-    payload.url = raw.url || notification.url || payload.url;
+    payload.url = raw.url || notification.url || (notification.click_action || '/');
     payload.massId = raw.massId || raw.mass_id || null;
   } catch (e) {
     // Non-JSON payload: keep the defaults.
@@ -61,18 +61,28 @@ self.addEventListener('push', (event) => {
 
   event.waitUntil(
     (async () => {
-      // App visible au premier plan : le snapshot Firestore a déjà affiché
-      // l'alerte, on n'ajoute pas une seconde notification système.
-      const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-      if (windows.some((client) => client.visibilityState === 'visible' || client.focused)) return;
-
+      // Toujours afficher, même si une fenêtre est visible :
+      //  - iOS/Safari retire l'autorisation à un site qui reçoit un push sans
+      //    rien afficher ;
+      //  - le tag commun avec la notification locale (`mass-<id>`, voir
+      //    src/lib/notifications.ts) fait que les deux se remplacent au lieu
+      //    de s'empiler.
       await self.registration.showNotification(payload.title, {
         body: payload.body,
         icon: '/icons/icon-192.png',
         badge: '/icons/icon-192.png',
         tag: payload.massId ? `mass-${payload.massId}` : 'lecapp-mass',
-        renotify: true,
-        data: { url: payload.url },
+        // SON : l'API Notifications n'expose pas d'option `sound`. C'est le
+        // canal système « par défaut » qui sonne, à condition que `silent`
+        // reste false — sinon le navigateur range l'alerte dans un canal muet
+        // (Android surtout, où le canal est mémorisé par le système).
+        // `renotify: false` évite de re-sonner quand la notification locale de
+        // l'app (même tag `mass-<id>`) est simplement remplacée.
+        silent: false,
+        renotify: false,
+        vibrate: [200, 100, 200],
+        timestamp: Date.now(),
+        data: { url: payload.url, massId: payload.massId },
       });
     })(),
   );

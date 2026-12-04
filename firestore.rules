@@ -245,12 +245,16 @@ service cloud.firestore {
     // Function la lit avec les droits admin).
     match /push_tokens/{tokenId} {
       allow list, get: if false;
-      allow create: if incoming().keys().hasAll(['token', 'parishId', 'createdAt']) &&
+      // `parishId` peut être null : abonnement global depuis la page d'accueil
+      // publique (l'appareil reçoit alors les alertes de toute nouvelle messe).
+      allow create: if incoming().keys().hasAll(['token', 'createdAt']) &&
                      incoming().token is string && incoming().token.size() <= 4096 &&
-                     isValidId(incoming().parishId) &&
+                     (!incoming().keys().contains('parishId') ||
+                       incoming().parishId == null ||
+                       isValidId(incoming().parishId)) &&
                      (!incoming().keys().contains('uid') || incoming().uid == null || incoming().uid is string) &&
                      (!incoming().keys().contains('platform') || incoming().platform is string);
-      allow update: if incoming().token == existing().token && incoming().parishId == existing().parishId;
+      allow update: if incoming().token == existing().token;
       allow delete: if true; // Chaque appareil peut se désabonner
     }
   }

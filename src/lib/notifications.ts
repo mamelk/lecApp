@@ -58,12 +58,82 @@ export const requestNotificationPermission = async (): Promise<NotificationPermi
   return Notification.requestPermission();
 };
 
+/**
+ * Son d'alerte — l'API Notifications n'a pas d'option `sound` et certains
+ * navigateurs n'émettent rien quand l'app est au premier plan. Un court bip
+ * synthétisé (aucun fichier à charger) garantit qu'on entend une messe
+ * arriver ; hors app ouverte, c'est le canal système du téléphone qui sonne
+ * (voir public/sw.js et functions/index.js).
+ */
+let alertAudio: AudioContext | null = null;
+
+const getAlertAudio = (): AudioContext | null => {
+  if (typeof window === 'undefined') return null;
+  try {
+    if (!alertAudio) {
+      const Ctor: typeof AudioContext | undefined =
+        window.AudioContext ??
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctor) return null;
+      alertAudio = new Ctor();
+    }
+    return alertAudio;
+  } catch {
+    return null;
+  }
+};
+
+export const playAlertSound = (): void => {
+  const ctx = getAlertAudio();
+  if (!ctx) return;
+  const play = () => {
+    const now = ctx.currentTime;
+    // Deux notes brèves, type carillon.
+    [880, 660].forEach((frequency, index) => {
+      const oscillator = ctx.createOscillator();
+      const gain = ctx.createGain();
+      oscillator.type = 'sine';
+      oscillator.frequency.value = frequency;
+      const start = now + index * 0.18;
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(0.28, start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.16);
+      oscillator.connect(gain).connect(ctx.destination);
+      oscillator.start(start);
+      oscillator.stop(start + 0.18);
+    });
+  };
+  if (ctx.state === 'suspended') {
+    void ctx.resume().then(play).catch(() => {});
+  } else {
+    play();
+  }
+};
+
+// Les navigateurs bloquent l'audio avant une interaction : on débloque le
+// contexte au premier geste pour que le bip puisse sonner ensuite.
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  const unlockAudio = () => {
+    const ctx = getAlertAudio();
+    if (ctx && ctx.state === 'suspended') void ctx.resume().catch(() => {});
+    window.removeEventListener('pointerdown', unlockAudio);
+    window.removeEventListener('keydown', unlockAudio);
+    window.removeEventListener('touchstart', unlockAudio);
+  };
+  window.addEventListener('pointerdown', unlockAudio);
+  window.addEventListener('keydown', unlockAudio);
+  window.addEventListener('touchstart', unlockAudio);
+}
+
 /** Affiche une notification via le SW (requis sur Android), sinon via l'API page. */
 const showNotification = async (
   title: string,
-  options: NotificationOptions & { data?: unknown },
+  // `vibrate` fait partie de la spec Notifications mais pas du type DOM.
+  options: NotificationOptions & { data?: unknown; vibrate?: number | number[] },
 ): Promise<void> => {
   if (!notificationsSupported() || Notification.permission !== 'granted') return;
+  // L'alerte système n'a pas d'option son : on accompagne le visuel d'un bip.
+  playAlertSound();
   try {
     const registration = await navigator.serviceWorker.getRegistration();
     if (registration) {
@@ -125,13 +195,23 @@ export const notifyNewMassesFromSnapshot = (snapshot: QuerySnapshot<DocumentData
       icon: '/icons/icon-192.png',
       badge: '/icons/icon-192.png',
       tag: `mass-${id}`,
+      // Même tag que le push FCM (public/sw.js) : une seule bulle, mais
+      // canal non silencieux pour que le téléphone sonne.
+      silent: false,
+      vibrate: [200, 100, 200],
       data: { url: '/' },
     });
   });
 };
 
-/** Enregistre l'abonnement push de cet appareil (permission déjà accordée). */
-const registerPushToken = async (parishId: string): Promise<'push' | 'local'> => {
+/**
+ * Enregistre l'abonnement push de cet appareil (permission déjà accordée).
+ *
+ * `parishId` vaut null pour un abonnement global (visiteur de la page
+ * d'accueil) : la Cloud Function notifie alors cet appareil quelle que soit
+ * la paroisse de la messe créée.
+ */
+const registerPushToken = async (parishId: string | null): Promise<'push' | 'local'> => {
   if (!VAPID_KEY || !('PushManager' in window)) return 'local';
   const registration =
     (await navigator.serviceWorker.getRegistration()) ?? (await navigator.serviceWorker.ready);
@@ -146,21 +226,30 @@ const registerPushToken = async (parishId: string): Promise<'push' | 'local'> =>
   });
   if (!token) return 'local';
 
-  await setDoc(doc(db, TOKEN_COLLECTION, token), {
-    token,
-    parishId,
-    uid: auth.currentUser?.uid ?? null,
-    platform: /android/i.test(navigator.userAgent)
-      ? 'android'
-      : /iphone|ipad/i.test(navigator.userAgent)
-        ? 'ios'
-        : 'web',
-    createdAt: serverTimestamp(),
-  });
+  await setDoc(
+    doc(db, TOKEN_COLLECTION, token),
+    {
+      token,
+      // null = alertes pour toutes les paroisses (page d'accueil publique).
+      parishId: parishId ?? null,
+      uid: auth.currentUser?.uid ?? null,
+      platform: /android/i.test(navigator.userAgent)
+        ? 'android'
+        : /iphone|ipad/i.test(navigator.userAgent)
+          ? 'ios'
+          : 'web',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true },
+  );
   localStorage.setItem(TOKEN_STORAGE_KEY, token);
   localStorage.removeItem(OPTOUT_STORAGE_KEY);
   return 'push';
 };
+
+/** Enregistrement réussi pendant cette session (évite les appels répétés). */
+let ensuredThisSession = false;
 
 /**
  * Ré-abonne silencieusement cet appareil si la permission est déjà accordée
@@ -168,32 +257,50 @@ const registerPushToken = async (parishId: string): Promise<'push' | 'local'> =>
  * échec réseau précédent, ancienne version de l'app…). Sans cela, un appareil
  * n'était jamais abonné au push tant que l'utilisateur ne recliquait pas.
  */
-export const ensurePushSubscription = async (parishId: string): Promise<void> => {
+export const ensurePushSubscription = async (parishId: string | null): Promise<void> => {
+  if (ensuredThisSession) return;
   if (!notificationsSupported() || Notification.permission !== 'granted') return;
   if (!VAPID_KEY || !('PushManager' in window)) return;
-  if (localStorage.getItem(TOKEN_STORAGE_KEY)) return;
   if (localStorage.getItem(OPTOUT_STORAGE_KEY)) return;
   try {
-    await registerPushToken(parishId);
+    // Toujours ré-enregistrer (et non seulement la première visite) : FCM
+    // renouvelle les jetons, et un jeton supprimé côté serveur (nettoyage des
+    // jetons expirés) ne doit pas couper définitivement les alertes.
+    const mode = await registerPushToken(parishId);
+    ensuredThisSession = mode === 'push';
   } catch (e) {
     console.warn('Ré-abonnement push silencieux impossible', e);
   }
 };
 
-/** Abonne cet appareil aux pushes de la paroisse (si configuré). Retourne le mode actif. */
+/** Abonne cet appareil aux pushes de nouvelle messe (si configuré). Retourne le mode actif. */
 export const subscribeToMassNotifications = async (
-  parishId: string,
+  parishId: string | null,
 ): Promise<'push' | 'local'> => {
   const permission = await requestNotificationPermission();
   if (permission !== 'granted') return 'local';
   if (!VAPID_KEY || !('PushManager' in window)) return 'local';
 
   try {
-    return await registerPushToken(parishId);
+    const mode = await registerPushToken(parishId);
+    if (mode === 'push') ensuredThisSession = true;
+    return mode;
   } catch (e) {
     console.error('Abonnement FCM impossible', e);
     return 'local';
   }
+};
+
+/**
+ * Demande la permission puis abonne l'appareil — à appeler depuis un clic
+ * (les navigateurs refusent une demande de permission sans geste utilisateur).
+ */
+export const enableMassAlerts = async (
+  parishId: string | null,
+): Promise<'push' | 'local' | 'denied'> => {
+  const permission = await requestNotificationPermission();
+  if (permission !== 'granted') return 'denied';
+  return subscribeToMassNotifications(parishId);
 };
 
 /** Retire l'abonnement de cet appareil (push) et mémorise le retrait. */
