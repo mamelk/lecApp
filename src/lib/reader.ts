@@ -9,7 +9,6 @@
 const READER_KEY = 'lecapp_reader_id';
 const READER_NAME_KEY = 'lecapp_reader_name';
 const LAST_PARISH_KEY = 'lecapp_last_parish';
-const READER_CODE_KEY = 'lecapp_reader_code_hash';
 
 const readKey = (key: string): string | null => {
   try {
@@ -39,17 +38,7 @@ export const storeReader = (id: string, name: string): void => {
 export const clearStoredReader = (): void => {
   writeKey(READER_KEY, null);
   writeKey(READER_NAME_KEY, null);
-  writeKey(READER_CODE_KEY, null);
 };
-
-/**
- * Code personnel du lecteur (6 chiffres) : seule son empreinte est conservée
- * sur l'appareil, pour rejouer la preuve auprès des règles Firestore sans
- * redemander le code à chaque action (voir src/lib/readerAccess.ts).
- */
-export const getStoredReaderCodeHash = (): string | null => readKey(READER_CODE_KEY);
-
-export const storeReaderCodeHash = (hash: string): void => writeKey(READER_CODE_KEY, hash);
 
 export const normalizeReaderCode = (raw: string): string => raw.replace(/\D/g, '').slice(0, 6);
 

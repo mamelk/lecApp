@@ -127,14 +127,13 @@ import {
 import {
   clearStoredReader,
   getLastParishId,
-  getStoredReaderCodeHash,
   getStoredReaderId,
   getStoredReaderName,
+  hashReaderCode,
   rememberLastParish,
   storeReader,
-  storeReaderCodeHash,
 } from './lib/reader';
-import { claimOrVerifyReader, unlockReader } from './lib/readerAccess';
+import { bindDeviceToReader } from './lib/readerAccess';
 import { Button, Card, Badge, PageHeader, SectionTitle, StatCard, Field, Input, Select, EmptyState, Modal, inputClass } from './components/ui';
 import { NAV_GROUPS, NAV_ITEMS, getNavItem, MOBILE_PRIMARY, NavId } from './navigation';
 import { ROLES, evaluateEligibility, proposeRanking, requiredMeetingsFor, carryOverPreparation, rankingDateOf, emptyPreparation, autoProposePlanning, ReaderEligibility } from './lib/ranking';
@@ -414,6 +413,29 @@ const DashboardView = ({ readers, upcomingMasses, upcomingMeetings, attendanceRe
   const [newPhoto, setNewPhoto] = useState<string>('');
   const [newRoles, setNewRoles] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
+  /** Code d'accès généré pour un lecteur : affiché une seule fois, à transmettre. */
+  const [accessCode, setAccessCode] = useState<{ reader: Reader; code: string } | null>(null);
+
+  /**
+   * Émet (ou regénère) le code d'accès personnel d'un lecteur. Le code n'est
+   * jamais stocké en clair : seule son empreinte part dans `reader_codes`, une
+   * collection que les clients ne peuvent pas lire.
+   */
+  const issueAccessCode = async (reader: Reader) => {
+    const code = String(Math.floor(100000 + Math.random() * 900000));
+    try {
+      await setDoc(doc(db, 'reader_codes', reader.id), {
+        readerId: reader.id,
+        parishId: reader.parishId,
+        codeHash: await hashReaderCode(reader.id, code),
+        createdAt: new Date().toISOString(),
+      });
+      setAccessCode({ reader, code });
+    } catch (e) {
+      console.error(e);
+      toast.error('Code impossible à générer. Vérifiez votre connexion et vos droits.');
+    }
+  };
 
   const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -863,10 +885,41 @@ const DashboardView = ({ readers, upcomingMasses, upcomingMeetings, attendanceRe
               >
                 <FileDown size={14} /> Rapport Individuel
               </Button>
+              <Button
+                onClick={() => void issueAccessCode(reader)}
+                variant="secondary"
+                className="w-full py-2 rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center justify-center gap-2"
+              >
+                <ShieldCheck size={14} /> Code d'accès lecteur
+              </Button>
             </div>
           </Card>
         ))}
       </div>
+
+      <Modal
+        isOpen={accessCode !== null}
+        onClose={() => setAccessCode(null)}
+        title="Code d'accès lecteur"
+      >
+        {accessCode && (
+          <div className="space-y-4">
+            <p className="text-xs leading-relaxed text-slate-400">
+              Remettez ce code à <b className="text-white">{accessCode.reader.prenom} {accessCode.reader.name}</b> :
+              il lui permet d'ouvrir son espace sur son téléphone et de confirmer ses lectures. Il n'est
+              affiché qu'une seule fois — regénérez-le si le lecteur l'a perdu.
+            </p>
+            <p className="rounded-2xl border border-accent/30 bg-accent/10 py-4 text-center text-3xl font-black tracking-[0.4em] text-accent">
+              {accessCode.code}
+            </p>
+            <div className="flex justify-end">
+              <Button variant="accent" onClick={() => setAccessCode(null)}>
+                J'ai noté le code
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 };
@@ -4214,10 +4267,6 @@ const PublicParishConsultation = ({ parish, onBack, onAdminRequest, onEstechClic
   useEffect(() => {
     if (!myReaderId) return;
     void ensurePushSubscription(parish.id);
-    // Rejoue silencieusement la preuve d'identité : les règles Firestore
-    // l'exigent avant d'accepter une confirmation ou un désistement.
-    const codeHash = getStoredReaderCodeHash();
-    if (codeHash) void unlockReader(myReaderId, codeHash).catch(() => {});
   }, [myReaderId, parish.id]);
 
   /** Lecteurs proposés dans « je suis… », triés par nom. */
@@ -4270,9 +4319,9 @@ const PublicParishConsultation = ({ parish, onBack, onAdminRequest, onEstechClic
   };
 
   /**
-   * Vérifie (ou crée à la première visite) le code du lecteur. Le nom n'est
-   * adopté que si le code est bon : un autre lecteur ne peut pas se déclarer
-   * à la place de celui-ci depuis son propre téléphone.
+   * Lie cet appareil au lecteur si le code d'accès remis par la paroisse est
+   * le bon. Le nom n'est adopté qu'après cette preuve : personne ne peut se
+   * déclarer à la place d'un autre, même en connaissant son nom.
    */
   const submitCode = async () => {
     if (!codeReader || codeBusy) return;
@@ -4284,26 +4333,31 @@ const PublicParishConsultation = ({ parish, onBack, onAdminRequest, onEstechClic
     setCodeBusy(true);
     setCodeError(null);
     try {
-      const { status, codeHash } = await claimOrVerifyReader(codeReader, code);
-      if (status === 'wrong') {
+      const result = await bindDeviceToReader(codeReader, code);
+      if (result === 'wrong-code') {
         setCodeError(
-          'Ce code ne correspond pas. Réessayez, ou demandez à la paroisse de réinitialiser votre code.',
+          "Ce code n'est pas valable pour ce lecteur. Utilisez le code remis par la paroisse, ou demandez-lui d'en générer un.",
         );
         return;
       }
+      if (result === 'device-auth-disabled') {
+        setCodeError(
+          "L'identification des appareils n'est pas encore activée. Demandez à l'administrateur d'activer la connexion anonyme dans Firebase Authentication.",
+        );
+        return;
+      }
+      if (result !== 'bound') {
+        setCodeError('Vérification impossible. Vérifiez votre connexion et réessayez.');
+        return;
+      }
       storeReader(codeReader.id, `${codeReader.prenom} ${codeReader.name}`);
-      storeReaderCodeHash(codeHash);
       setMyReaderId(codeReader.id);
       setCodeReader(null);
       setCodeInput('');
       // Le jeton de cet appareil est réécrit avec l'identité : les alertes
       // personnelles (« votre lecture est fixée ») arrivent ici.
       void ensurePushSubscription(parish.id, { force: true });
-      toast.success(
-        status === 'claimed'
-          ? `${codeReader.prenom}, votre code est enregistré : cet appareil est prêt.`
-          : `Code vérifié, bienvenue ${codeReader.prenom} !`,
-      );
+      toast.success(`${codeReader.prenom}, votre espace est prêt sur cet appareil.`);
     } catch (e) {
       console.error(e);
       setCodeError('Vérification impossible. Vérifiez votre connexion et réessayez.');
@@ -4359,7 +4413,7 @@ const PublicParishConsultation = ({ parish, onBack, onAdminRequest, onEstechClic
       if (e?.code === 'permission-denied' && me) {
         setCodeReader(me);
         setCodeInput('');
-        setCodeError('Saisissez votre code personnel pour répondre à cette lecture.');
+        setCodeError('Saisissez votre code d’accès pour répondre à cette lecture.');
         return;
       }
       toast.error("Enregistrement impossible. Vérifiez votre connexion et réessayez.");
@@ -4784,8 +4838,8 @@ const PublicParishConsultation = ({ parish, onBack, onAdminRequest, onEstechClic
                   présence et préviendra ce téléphone dès que la paroisse vous classe.
                 </p>
                 <p className="text-[11px] leading-relaxed text-slate-500">
-                  Un code personnel à 6 chiffres protège votre nom : vous le choisissez la première fois,
-                  et il empêche une autre personne de confirmer ou d'annuler vos lectures à votre place.
+                  Demandez votre code d'accès à la paroisse : il relie votre nom à ce téléphone et empêche
+                  une autre personne de confirmer ou d'annuler vos lectures à votre place.
                 </p>
                 <Select value="" onChange={(e) => chooseReader(e.target.value)} className={inputClass}>
                   <option value="">— Je suis… —</option>
@@ -4883,9 +4937,9 @@ const PublicParishConsultation = ({ parish, onBack, onAdminRequest, onEstechClic
         {/* Code personnel : preuve d'identité avant de confirmer une lecture */}
         <Modal isOpen={codeReader !== null} onClose={closeCodeDialog} title="Votre code personnel">
           <p className="text-xs leading-relaxed text-slate-400">
-            {codeReader ? `${codeReader.prenom} ${codeReader.name}` : ''} — saisissez votre code à 6
-            chiffres. La première fois, choisissez-le et retenez-le : il empêche une autre personne de
-            confirmer ou d'annuler vos lectures à votre place.
+            {codeReader ? `${codeReader.prenom} ${codeReader.name}` : ''} — saisissez le code d'accès à 6
+            chiffres remis par la paroisse. Il lie votre nom à cet appareil : personne d'autre ne pourra
+            confirmer ou annuler vos lectures.
           </p>
           <div className="mt-4 space-y-3">
             <Field label="Code à 6 chiffres">
@@ -5515,9 +5569,14 @@ export default function App() {
 
   useEffect(() => {
     return onAuthStateChanged(auth, u => {
-      setUser(u);
+      // Le téléphone d'un lecteur se connecte anonymement pour prouver son
+      // identité (src/lib/readerAccess.ts). Cette session n'est pas un compte
+      // administrateur : on la traite comme une visiteuse, sinon l'app
+      // ouvrirait l'espace admin et la connexion Google la remplacerait.
+      const account = u && !u.isAnonymous ? u : null;
+      setUser(account);
       setLoading(false);
-      if (u) {
+      if (account) {
         // If logged in and no parish selected, maybe go to admin selection
         if (view === 'auth') {
           setView('admin');

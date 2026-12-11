@@ -10,14 +10,17 @@ service cloud.firestore {
 
     // 0.1 Global Helpers
     function isSignedIn() { return request.auth != null; }
+    // Compte réel (connexion Google). La session anonyme qui lie le téléphone
+    // d'un lecteur est authentifiée mais ne doit jamais valoir administrateur.
+    function isRealAccount() { return isSignedIn() && request.auth.token.email != null; }
     function isAdmin() { 
-      return isSignedIn() && (
+      return isRealAccount() && (
         exists(/databases/$(database)/documents/global_admins/$(request.auth.uid)) ||
         request.auth.token.email == 'mamelkmanama@gmail.com'
       ); 
     }
     function isParishAdmin(parishId) { 
-      return isSignedIn() && (
+      return isRealAccount() && (
         exists(/databases/$(database)/documents/parishes/$(parishId)/admins/$(request.auth.uid)) ||
         get(/databases/$(database)/documents/parishes/$(parishId)).data.adminId == request.auth.uid
       ); 
@@ -32,13 +35,13 @@ service cloud.firestore {
     // Code personnel du lecteur : empreinte SHA-256 hexadécimale du code.
     function isCodeHash(value) { return value is string && value.size() == 64; }
 
-    // Vrai quand cet appareil a saisi le bon code du lecteur (voir
-    // src/lib/readerAccess.ts). Les deux documents sont illisibles côté client.
-    function readerUnlocked(readerId) {
-      return exists(/databases/$(database)/documents/reader_codes/$(readerId)) &&
-             exists(/databases/$(database)/documents/reader_unlocks/$(readerId)) &&
-             get(/databases/$(database)/documents/reader_unlocks/$(readerId)).data.codeHash ==
-               get(/databases/$(database)/documents/reader_codes/$(readerId)).data.codeHash;
+    // Vrai quand l'appareil qui écrit est celui que ce lecteur a lié à son nom
+    // (voir src/lib/readerAccess.ts). La preuve est propre à l'appareil : ce
+    // n'est pas un drapeau global qu'un autre téléphone pourrait exploiter.
+    function deviceOwnsReader(readerId) {
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/reader_devices/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/reader_devices/$(request.auth.uid)).data.readerId == readerId;
     }
 
     // 1. Entities Validation
@@ -245,7 +248,9 @@ service cloud.firestore {
     }
 
     match /global_admins/{adminId} {
-      allow read: if isSignedIn();
+      // La liste des administrateurs n'est pas lisible par une session
+      // lecteur anonyme.
+      allow read: if isRealAccount();
       allow write: if false; // Managed via console
     }
 
@@ -268,47 +273,51 @@ service cloud.firestore {
     // écrites depuis la page publique — le lecteur n'a pas de compte. La clé
     // du document est `<planningId>_<readerId>`, donc une réponse par poste.
     //
-    // Garde-fou d'identité : il faut avoir saisi le code personnel du lecteur
-    // sur cet appareil (`reader_unlocks`), sinon n'importe qui pourrait
-    // confirmer ou annuler une lecture au nom d'un autre.
+    // Garde-fou d'identité : l'appareil qui écrit doit être celui que ce
+    // lecteur a lié à son nom (`reader_devices`), sinon un autre téléphone
+    // pourrait confirmer ou annuler une lecture au nom d'un autre.
     match /assignment_responses/{responseId} {
       allow read: if true;
       allow create: if isValidResponse(incoming()) &&
-                      readerUnlocked(incoming().readerId);
+                      deviceOwnsReader(incoming().readerId);
       allow update: if isValidResponse(incoming()) &&
                       incoming().readerId == existing().readerId &&
                       incoming().planningId == existing().planningId &&
-                      readerUnlocked(incoming().readerId);
+                      deviceOwnsReader(incoming().readerId);
       allow delete: if false;
     }
 
     // Codes personnels des lecteurs : l'empreinte du code, jamais le code.
-    // Aucune lecture côté client (elle donnerait la clé d'identité) ; la
-    // création se fait à la première déclaration, et la paroisse peut
-    // réinitialiser un code en supprimant le document.
+    // Aucune lecture côté client ; seul un administrateur de la paroisse peut
+    // créer ou regénérer un code, et c'est lui qui le remet au lecteur. Un nom
+    // jamais réclamé ne peut donc pas être pris par quelqu'un d'autre.
     match /reader_codes/{readerId} {
       allow get, list: if false;
-      allow create: if isValidId(readerId) &&
-                       incoming().keys().hasAll(['readerId', 'parishId', 'codeHash', 'createdAt']) &&
-                       incoming().readerId == readerId &&
-                       isValidId(incoming().parishId) &&
-                       isCodeHash(incoming().codeHash) &&
-                       get(/databases/$(database)/documents/readers/$(readerId)).data.parishId == incoming().parishId;
-      allow update: if false;
+      allow create, update: if isValidId(readerId) &&
+                               incoming().keys().hasAll(['readerId', 'parishId', 'codeHash', 'createdAt']) &&
+                               incoming().readerId == readerId &&
+                               isValidId(incoming().parishId) &&
+                               isCodeHash(incoming().codeHash) &&
+                               isAnyAdmin(incoming().parishId) &&
+                               get(/databases/$(database)/documents/readers/$(readerId)).data.parishId == incoming().parishId;
       allow delete: if isAnyAdmin(existing().parishId);
     }
 
-    // Preuve qu'un appareil connaît le code du lecteur : elle ne peut être
-    // écrite qu'avec l'empreinte exacte du code enregistré.
-    match /reader_unlocks/{readerId} {
+    // Appareil lié à un lecteur : le document porte l'identité Firebase de
+    // l'appareil (connexion anonyme), donc un autre téléphone ne peut ni le
+    // lire ni répondre à la place de ce lecteur, même avec le code.
+    match /reader_devices/{uid} {
       allow get, list: if false;
-      allow create, update: if isValidId(readerId) &&
-                               incoming().keys().hasAll(['readerId', 'codeHash']) &&
-                               incoming().readerId == readerId &&
+      allow create, update: if isSignedIn() &&
+                               request.auth.uid == uid &&
+                               incoming().keys().hasAll(['readerId', 'parishId', 'codeHash', 'createdAt']) &&
+                               isValidId(incoming().readerId) &&
+                               isValidId(incoming().parishId) &&
                                isCodeHash(incoming().codeHash) &&
-                               exists(/databases/$(database)/documents/reader_codes/$(readerId)) &&
-                               incoming().codeHash == get(/databases/$(database)/documents/reader_codes/$(readerId)).data.codeHash;
-      allow delete: if false;
+                               exists(/databases/$(database)/documents/reader_codes/$(incoming().readerId)) &&
+                               incoming().codeHash == get(/databases/$(database)/documents/reader_codes/$(incoming().readerId)).data.codeHash &&
+                               get(/databases/$(database)/documents/readers/$(incoming().readerId)).data.parishId == incoming().parishId;
+      allow delete: if isSignedIn() && request.auth.uid == uid;
     }
 
     // Jetons d'abonnement push (FCM Web Push) : chaque appareil écrit son
